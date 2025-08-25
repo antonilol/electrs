@@ -151,3 +151,21 @@ doc = "Logging filters, overriding `RUST_LOG` environment variable (see https://
 name = "signet_magic"
 type = "String"
 doc = "network magic for custom signet network in hex format, as found in Bitcoin Core logs (signet only)"
+
+[[param]]
+name = "index_funding"
+type = "crate::config::EnableIndex"
+doc = "Enable funding index ('never', 'auto', or 'always')"
+default = "Default::default()"
+
+[[param]]
+name = "index_spending"
+type = "crate::config::EnableIndex"
+doc = "Enable spending index ('never', 'auto', or 'always')"
+default = "Default::default()"
+
+[[param]]
+name = "index_txid"
+type = "crate::config::EnableIndex"
+doc = "Enable txid index ('never', 'auto', or 'always'). Setting this to 'auto' will enable it when Bitcoin Core does not have txindex enabled."
+default = "Default::default()"

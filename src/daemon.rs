@@ -15,6 +15,7 @@ use std::path::Path;
 use crate::{
     chain::{Chain, NewHeader},
     config::Config,
+    index::IndexFilter,
     metrics::Metrics,
     p2p::Connection,
     signals::ExitFlag,
@@ -101,6 +102,8 @@ fn rpc_connect(config: &Config) -> Result<Client> {
 pub struct Daemon {
     p2p: Mutex<Connection>,
     rpc: Client,
+    has_txindex: bool,
+    index_filter: IndexFilter,
 }
 
 impl Daemon {
@@ -138,13 +141,33 @@ impl Daemon {
             bail!("electrs requires non-pruned bitcoind node");
         }
 
+        let has_txindex = rpc.get_index_info()?.txindex.is_some();
+        let index_filter = IndexFilter::new(
+            config.index_funding.should_enable(|| true),
+            config.index_spending.should_enable(|| true),
+            config.index_txid.should_enable(|| !has_txindex),
+        );
+
         let p2p = Mutex::new(Connection::connect(
             config.network,
             config.daemon_p2p_addr,
             metrics,
             config.signet_magic,
         )?);
-        Ok(Self { p2p, rpc })
+        Ok(Self {
+            p2p,
+            rpc,
+            has_txindex,
+            index_filter,
+        })
+    }
+
+    pub(crate) fn has_txindex(&self) -> bool {
+        self.has_txindex
+    }
+
+    pub(crate) fn index_filter(&self) -> IndexFilter {
+        self.index_filter
     }
 
     pub(crate) fn estimate_fee(&self, nblocks: u16) -> Result<Option<Amount>> {
@@ -191,14 +214,10 @@ impl Daemon {
         &self,
         txid: &Txid,
         blockhash: Option<BlockHash>,
-    ) -> Result<Value> {
-        use bitcoin::consensus::serde::{hex::Lower, Hex, With};
-
-        let tx = self.get_transaction(txid, blockhash)?;
-        #[derive(serde::Serialize)]
-        #[serde(transparent)]
-        struct TxAsHex(#[serde(with = "With::<Hex<Lower>>")] Transaction);
-        serde_json::to_value(TxAsHex(tx)).map_err(Into::into)
+    ) -> Result<String> {
+        self.rpc
+            .get_raw_transaction_hex(txid, blockhash.as_ref())
+            .context("failed to get transaction")
     }
 
     pub(crate) fn get_transaction(

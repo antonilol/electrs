@@ -1,8 +1,9 @@
 use std::ops::ControlFlow;
 
 use anyhow::{Context, Result};
-use bitcoin::{BlockHash, Txid};
+use bitcoin::{hex::DisplayHex, BlockHash, Txid};
 use bitcoin_slices::{bsl, Error::VisitBreak, Visit, Visitor};
+use serde_json::Value;
 
 use crate::{
     cache::Cache,
@@ -10,7 +11,7 @@ use crate::{
     config::Config,
     daemon::Daemon,
     db::DBStore,
-    index::Index,
+    index::{Index, IndexFilter},
     mempool::{FeeHistogram, Mempool},
     metrics::Metrics,
     signals::ExitFlag,
@@ -31,12 +32,13 @@ pub(crate) enum Error {
 }
 
 impl Tracker {
-    pub fn new(config: &Config, metrics: Metrics) -> Result<Self> {
+    pub fn new(config: &Config, metrics: Metrics, index_filter: IndexFilter) -> Result<Self> {
         let store = DBStore::open(
             &config.db_path,
             config.db_log_dir.as_deref(),
             config.auto_reindex,
             config.db_parallelism,
+            index_filter,
         )?;
         let chain = Chain::new(config.network);
         Ok(Self {
@@ -71,7 +73,7 @@ impl Tracker {
         status.get_unspent(self.index.chain())
     }
 
-    pub(crate) fn sync(&mut self, daemon: &Daemon, exit_flag: &ExitFlag) -> Result<bool> {
+    pub(crate) fn sync(&mut self, daemon: &mut Daemon, exit_flag: &ExitFlag) -> Result<bool> {
         let done = self.index.sync(daemon, exit_flag)?;
         if done && !self.ignore_mempool {
             self.mempool.sync(daemon, exit_flag);
@@ -102,13 +104,17 @@ impl Tracker {
         status.get_balance(self.chain())
     }
 
-    pub(crate) fn lookup_transaction(
+    /// Get a transaction's blockhash and raw data using a lookup in the `txid` index and linear
+    /// search in blocks.
+    ///
+    /// Does not require Bitcoin Core's `txindex`.
+    fn lookup_transaction(
         &self,
         daemon: &Daemon,
         txid: Txid,
     ) -> Result<Option<(BlockHash, Box<[u8]>)>> {
         // Note: there are two blocks with coinbase transactions having same txid (see BIP-30)
-        let blockhashes = self.index.filter_by_txid(txid);
+        let blockhashes = self.index.filter_by_txid(txid)?;
         let mut result = None;
         daemon.for_blocks(blockhashes, |blockhash, block| {
             if result.is_some() {
@@ -121,6 +127,36 @@ impl Tracker {
             };
         })?;
         Ok(result)
+    }
+
+    /// Get a transaction as hex.
+    ///
+    /// Either requires the `txid` index or Bitcoin Core's `txindex`.
+    pub(crate) fn lookup_transaction_hex(
+        &self,
+        daemon: &Daemon,
+        txid: Txid,
+    ) -> Result<Option<String>> {
+        if daemon.has_txindex() {
+            Ok(Some(daemon.get_transaction_hex(&txid, None)?))
+        } else {
+            self.lookup_transaction(daemon, txid)
+                .map(|a| a.map(|(_blockhash, tx)| tx.to_lower_hex_string()))
+        }
+    }
+
+    /// Get transaction info (getrawtransaction with verbosity=1).
+    ///
+    /// Either requires the `txid` index or Bitcoin Core's `txindex`.
+    pub(crate) fn lookup_transaction_info(&self, daemon: &Daemon, txid: Txid) -> Result<Value> {
+        let blockhash = if daemon.has_txindex() {
+            None
+        } else {
+            self.lookup_transaction(daemon, txid)?
+                .map(|(blockhash, _tx)| blockhash)
+        };
+
+        daemon.get_transaction_info(&txid, blockhash)
     }
 }
 

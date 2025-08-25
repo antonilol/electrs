@@ -337,7 +337,7 @@ impl ScriptHashStatus {
         // Will be updated during the following block scans
         let mut result = HashMap::<BlockHash, HashMap<usize, TxEntry>>::new();
 
-        let funding_blockhashes = index.limit_result(index.filter_by_funding(self.scripthash))?;
+        let funding_blockhashes = index.limit_result(index.filter_by_funding(self.scripthash)?)?;
         self.for_new_blocks(funding_blockhashes, daemon, |blockhash, block| {
             let block_entries = result.entry(blockhash).or_default(); // the block may already exist
 
@@ -355,9 +355,12 @@ impl ScriptHashStatus {
                     .outputs = filtered_outputs.result;
             }
         })?;
+        // Return an error now before calling filter_by_spending in
+        // a parallel iterator so we can safely unwrap there
+        index.check_spending()?;
         let spending_blockhashes: HashSet<BlockHash> = outpoints
             .par_iter() // use rayon for concurrent index lookups
-            .flat_map_iter(|outpoint| index.filter_by_spending(*outpoint))
+            .flat_map_iter(|outpoint| index.filter_by_spending(*outpoint).unwrap())
             .collect();
         self.for_new_blocks(spending_blockhashes, daemon, |blockhash, block| {
             let block_entries = result.entry(blockhash).or_default(); // the block may already exist

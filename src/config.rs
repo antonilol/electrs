@@ -121,6 +121,54 @@ impl From<BitcoinNetwork> for Network {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub enum EnableIndex {
+    Never,
+    #[default]
+    Auto,
+    Always,
+}
+
+impl EnableIndex {
+    /// Returns `false` or `true` for "never" or "always", respectively.
+    /// For "auto" the return value of the closure is returned.
+    pub fn should_enable(self, f: impl FnOnce() -> bool) -> bool {
+        match self {
+            Self::Never => false,
+            Self::Auto => f(),
+            Self::Always => true,
+        }
+    }
+}
+
+impl FromStr for EnableIndex {
+    type Err = InvalidEnableIndexValue;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(match s {
+            "never" => Self::Never,
+            "auto" => Self::Auto,
+            "always" => Self::Always,
+            _ => return Err(InvalidEnableIndexValue(s.to_owned())),
+        })
+    }
+}
+
+impl ::configure_me::parse_arg::ParseArgFromStr for EnableIndex {
+    fn describe_type<W: fmt::Write>(mut writer: W) -> fmt::Result {
+        write!(writer, "either 'never', 'auto', or 'always'")
+    }
+}
+
+#[derive(Debug)]
+pub struct InvalidEnableIndexValue(String);
+
+impl fmt::Display for InvalidEnableIndexValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid option '{}'", self.0)
+    }
+}
+
 /// Parsed and post-processed configuration
 #[derive(Debug)]
 pub struct Config {
@@ -146,6 +194,9 @@ pub struct Config {
     pub disable_electrum_rpc: bool,
     pub server_banner: String,
     pub signet_magic: Magic,
+    pub index_funding: EnableIndex,
+    pub index_spending: EnableIndex,
+    pub index_txid: EnableIndex,
 }
 
 pub struct SensitiveAuth(pub Auth);
@@ -374,6 +425,9 @@ impl Config {
             disable_electrum_rpc: config.disable_electrum_rpc,
             server_banner: config.server_banner,
             signet_magic: magic,
+            index_txid: config.index_txid,
+            index_funding: config.index_funding,
+            index_spending: config.index_spending,
         };
         eprintln!(
             "Starting electrs {} on {} {} with {:?}",

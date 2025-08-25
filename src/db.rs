@@ -4,6 +4,7 @@ use rust_rocksdb as rocksdb;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::index::IndexFilter;
 use crate::types::{HashPrefix, SerializedHashPrefixRow, SerializedHeaderRow};
 
 #[derive(Default)]
@@ -28,6 +29,7 @@ impl WriteBatch {
 pub struct DBStore {
     db: rocksdb::DB,
     bulk_import: AtomicBool,
+    index_filter: IndexFilter,
 }
 
 const CONFIG_CF: &str = "config";
@@ -84,7 +86,7 @@ struct Config {
     format: u64,
 }
 
-const CURRENT_FORMAT: u64 = 0;
+const CURRENT_FORMAT: u64 = 1;
 
 impl Default for Config {
     fn default() -> Self {
@@ -124,7 +126,12 @@ impl DBStore {
             .collect()
     }
 
-    fn open_internal(path: &Path, log_dir: Option<&Path>, parallelism: u8) -> Result<Self> {
+    fn open_internal(
+        path: &Path,
+        log_dir: Option<&Path>,
+        parallelism: u8,
+        index_filter: IndexFilter,
+    ) -> Result<Self> {
         let mut db_opts = default_opts(parallelism);
         db_opts.create_if_missing(true);
         db_opts.create_missing_column_families(true);
@@ -149,6 +156,7 @@ impl DBStore {
         let store = DBStore {
             db,
             bulk_import: AtomicBool::new(true),
+            index_filter,
         };
         Ok(store)
     }
@@ -167,8 +175,9 @@ impl DBStore {
         log_dir: Option<&Path>,
         auto_reindex: bool,
         parallelism: u8,
+        index_filter: IndexFilter,
     ) -> Result<Self> {
-        let mut store = Self::open_internal(path, log_dir, parallelism)?;
+        let mut store = Self::open_internal(path, log_dir, parallelism, index_filter)?;
         let config = store.get_config();
         debug!("DB {:?}", config);
         let mut config = config.unwrap_or_default(); // use default config when DB is empty
@@ -176,14 +185,44 @@ impl DBStore {
         let reindex_cause = if store.is_legacy_format() {
             Some("legacy format".to_owned())
         } else if config.format != CURRENT_FORMAT {
-            Some(format!(
-                "unsupported format {} != {}",
-                config.format, CURRENT_FORMAT
-            ))
+            match config.format {
+                0 => {
+                    if let Some(tip) = store
+                        .db
+                        .get_cf(store.headers_cf(), TIP_KEY)
+                        .expect("get_tip failed")
+                    {
+                        let mut opts = rocksdb::WriteOptions::default();
+                        opts.set_sync(true);
+                        opts.disable_wal(false);
+
+                        // move the tip
+                        store
+                            .db
+                            .put_cf_opt(store.config_cf(), TIP_KEY, &tip, &opts)
+                            .unwrap();
+                        store.db.delete_cf(store.headers_cf(), TIP_KEY).unwrap();
+
+                        // set separate tips for each cf in config
+                        for cf_name in [TXID_CF, FUNDING_CF, SPENDING_CF] {
+                            store
+                                .db
+                                .put_cf_opt(store.config_cf(), cf_name, &tip, &opts)
+                                .unwrap();
+                        }
+                    }
+                    config.format = CURRENT_FORMAT;
+                    None
+                }
+                format => Some(format!(
+                    "unsupported format {} != {}",
+                    format, CURRENT_FORMAT
+                )),
+            }
         } else {
             None
         };
-        if let Some(cause) = reindex_cause {
+        if let Some(cause) = &reindex_cause {
             if !auto_reindex {
                 bail!("re-index required due to {}", cause);
             }
@@ -200,7 +239,7 @@ impl DBStore {
                     path.display()
                 )
             })?;
-            store = Self::open_internal(path, log_dir, parallelism)?;
+            store = Self::open_internal(path, log_dir, parallelism, index_filter)?;
             config = Config::default(); // re-init config after dropping DB
         }
         if config.compacted {
@@ -233,22 +272,49 @@ impl DBStore {
     pub(crate) fn iter_funding(
         &self,
         prefix: HashPrefix,
-    ) -> impl Iterator<Item = SerializedHashPrefixRow> + '_ {
-        self.iter_prefix_cf(self.funding_cf(), prefix)
+    ) -> Result<impl Iterator<Item = SerializedHashPrefixRow> + '_> {
+        self.check_funding()?;
+        Ok(self.iter_prefix_cf(self.funding_cf(), prefix))
     }
 
     pub(crate) fn iter_spending(
         &self,
         prefix: HashPrefix,
-    ) -> impl Iterator<Item = SerializedHashPrefixRow> + '_ {
-        self.iter_prefix_cf(self.spending_cf(), prefix)
+    ) -> Result<impl Iterator<Item = SerializedHashPrefixRow> + '_> {
+        self.check_spending()?;
+        Ok(self.iter_prefix_cf(self.spending_cf(), prefix))
     }
 
     pub(crate) fn iter_txid(
         &self,
         prefix: HashPrefix,
-    ) -> impl Iterator<Item = SerializedHashPrefixRow> + '_ {
-        self.iter_prefix_cf(self.txid_cf(), prefix)
+    ) -> Result<impl Iterator<Item = SerializedHashPrefixRow> + '_> {
+        self.check_txid()?;
+        Ok(self.iter_prefix_cf(self.txid_cf(), prefix))
+    }
+
+    pub(crate) fn check_funding(&self) -> Result<()> {
+        // TODO also bail if not up to date
+        if !self.index_filter.index_funding() {
+            bail!("no 'funding'");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_spending(&self) -> Result<()> {
+        // TODO also bail if not up to date
+        if !self.index_filter.index_spending() {
+            bail!("no 'spending'");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_txid(&self) -> Result<()> {
+        // TODO also bail if not up to date
+        if !self.index_filter.index_txid() {
+            bail!("no 'txid'");
+        }
+        Ok(())
     }
 
     fn iter_cf<const N: usize>(
@@ -278,8 +344,15 @@ impl DBStore {
 
     pub(crate) fn get_tip(&self) -> Option<Vec<u8>> {
         self.db
-            .get_cf(self.headers_cf(), TIP_KEY)
+            .get_cf(self.config_cf(), TIP_KEY)
             .expect("get_tip failed")
+    }
+
+    pub(crate) fn get_tip_of(&self, cf: &str) -> Option<Vec<u8>> {
+        assert!([TXID_CF, FUNDING_CF, SPENDING_CF].contains(&cf));
+        self.db
+            .get_cf(self.config_cf(), cf)
+            .expect("get_tip_of failed")
     }
 
     pub(crate) fn write(&self, batch: &WriteBatch) {
@@ -296,7 +369,18 @@ impl DBStore {
         for key in &batch.header_rows {
             db_batch.put_cf(self.headers_cf(), key, b"");
         }
-        db_batch.put_cf(self.headers_cf(), TIP_KEY, batch.tip_row);
+
+        let config_cf = self.config_cf();
+        db_batch.put_cf(config_cf, TIP_KEY, batch.tip_row);
+        if self.index_filter.index_funding() {
+            db_batch.put_cf(config_cf, FUNDING_CF, batch.tip_row);
+        }
+        if self.index_filter.index_spending() {
+            db_batch.put_cf(config_cf, SPENDING_CF, batch.tip_row);
+        }
+        if self.index_filter.index_txid() {
+            db_batch.put_cf(config_cf, TXID_CF, batch.tip_row);
+        }
 
         let mut opts = rocksdb::WriteOptions::new();
         let bulk_import = self.bulk_import.load(Ordering::Relaxed);
@@ -437,6 +521,7 @@ impl Drop for DBStore {
 #[cfg(test)]
 mod tests {
     use super::{rocksdb, DBStore, WriteBatch, CURRENT_FORMAT};
+    use crate::index::IndexFilter;
     use std::ffi::{OsStr, OsString};
     use std::path::Path;
 
@@ -444,13 +529,13 @@ mod tests {
     fn test_reindex_new_format() {
         let dir = tempfile::tempdir().unwrap();
         {
-            let store = DBStore::open(dir.path(), None, false, 1).unwrap();
+            let store = DBStore::open(dir.path(), None, false, 1, IndexFilter::default()).unwrap();
             let mut config = store.get_config().unwrap();
             config.format += 1;
             store.set_config(config);
         };
         assert_eq!(
-            DBStore::open(dir.path(), None, false, 1)
+            DBStore::open(dir.path(), None, false, 1, IndexFilter::default())
                 .err()
                 .unwrap()
                 .to_string(),
@@ -461,7 +546,7 @@ mod tests {
             )
         );
         {
-            let store = DBStore::open(dir.path(), None, true, 1).unwrap();
+            let store = DBStore::open(dir.path(), None, true, 1, IndexFilter::default()).unwrap();
             store.flush();
             let config = store.get_config().unwrap();
             assert_eq!(config.format, CURRENT_FORMAT);
@@ -479,14 +564,14 @@ mod tests {
             db.put(b"F", b"").unwrap(); // insert legacy DB compaction marker (in 'default' column family)
         };
         assert_eq!(
-            DBStore::open(dir.path(), None, false, 1)
+            DBStore::open(dir.path(), None, false, 1, IndexFilter::default())
                 .err()
                 .unwrap()
                 .to_string(),
             format!("re-index required due to legacy format",)
         );
         {
-            let store = DBStore::open(dir.path(), None, true, 1).unwrap();
+            let store = DBStore::open(dir.path(), None, true, 1, IndexFilter::default()).unwrap();
             store.flush();
             let config = store.get_config().unwrap();
             assert_eq!(config.format, CURRENT_FORMAT);
@@ -496,7 +581,7 @@ mod tests {
     #[test]
     fn test_db_prefix_scan() {
         let dir = tempfile::tempdir().unwrap();
-        let store = DBStore::open(dir.path(), None, true, 1).unwrap();
+        let store = DBStore::open(dir.path(), None, true, 1, IndexFilter::default()).unwrap();
 
         let items = [
             *b"ab          ",
@@ -514,14 +599,14 @@ mod tests {
             ..Default::default()
         });
 
-        let rows = store.iter_txid(*b"abcdefgh");
+        let rows = store.iter_txid(*b"abcdefgh").unwrap();
         assert_eq!(rows.collect::<Vec<_>>(), items[1..5]);
     }
 
     #[test]
     fn test_db_log_in_same_dir() {
         let dir1 = tempfile::tempdir().unwrap();
-        let _store = DBStore::open(dir1.path(), None, true, 1).unwrap();
+        let _store = DBStore::open(dir1.path(), None, true, 1, IndexFilter::default()).unwrap();
 
         // LOG file is created in dir1
         let dir_files = list_log_files(dir1.path());
@@ -529,7 +614,14 @@ mod tests {
 
         let dir2 = tempfile::tempdir().unwrap();
         let dir3 = tempfile::tempdir().unwrap();
-        let _store = DBStore::open(dir2.path(), Some(dir3.path()), true, 1).unwrap();
+        let _store = DBStore::open(
+            dir2.path(),
+            Some(dir3.path()),
+            true,
+            1,
+            IndexFilter::default(),
+        )
+        .unwrap();
 
         // *_LOG file is not created in dir2, but in dir3
         let dir_files = list_log_files(dir2.path());

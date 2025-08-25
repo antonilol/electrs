@@ -80,6 +80,42 @@ impl Stats {
     }
 }
 
+// TODO bitflags?
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexFilter {
+    index_funding: bool,
+    index_spending: bool,
+    index_txid: bool,
+}
+
+impl IndexFilter {
+    pub(crate) fn new(index_funding: bool, index_spending: bool, index_txid: bool) -> Self {
+        Self {
+            index_funding,
+            index_spending,
+            index_txid,
+        }
+    }
+
+    pub(crate) fn index_funding(&self) -> bool {
+        self.index_funding
+    }
+
+    pub(crate) fn index_spending(&self) -> bool {
+        self.index_spending
+    }
+
+    pub(crate) fn index_txid(&self) -> bool {
+        self.index_txid
+    }
+}
+
+impl Default for IndexFilter {
+    fn default() -> Self {
+        Self::new(true, true, true)
+    }
+}
+
 /// Confirmed transactions' address index
 pub struct Index {
     store: DBStore,
@@ -138,31 +174,41 @@ impl Index {
         Ok(result)
     }
 
-    pub(crate) fn filter_by_txid(&self, txid: Txid) -> impl Iterator<Item = BlockHash> + '_ {
-        self.store
-            .iter_txid(TxidRow::scan_prefix(txid))
+    pub(crate) fn filter_by_txid(
+        &self,
+        txid: Txid,
+    ) -> Result<impl Iterator<Item = BlockHash> + '_> {
+        Ok(self
+            .store
+            .iter_txid(TxidRow::scan_prefix(txid))?
             .map(|row| HashPrefixRow::from_db_row(row).height())
-            .filter_map(move |height| self.chain.get_block_hash(height))
+            .filter_map(move |height| self.chain.get_block_hash(height)))
     }
 
     pub(crate) fn filter_by_funding(
         &self,
         scripthash: ScriptHash,
-    ) -> impl Iterator<Item = BlockHash> + '_ {
-        self.store
-            .iter_funding(ScriptHashRow::scan_prefix(scripthash))
+    ) -> Result<impl Iterator<Item = BlockHash> + '_> {
+        Ok(self
+            .store
+            .iter_funding(ScriptHashRow::scan_prefix(scripthash))?
             .map(|row| HashPrefixRow::from_db_row(row).height())
-            .filter_map(move |height| self.chain.get_block_hash(height))
+            .filter_map(move |height| self.chain.get_block_hash(height)))
     }
 
     pub(crate) fn filter_by_spending(
         &self,
         outpoint: OutPoint,
-    ) -> impl Iterator<Item = BlockHash> + '_ {
-        self.store
-            .iter_spending(SpendingPrefixRow::scan_prefix(outpoint))
+    ) -> Result<impl Iterator<Item = BlockHash> + '_> {
+        Ok(self
+            .store
+            .iter_spending(SpendingPrefixRow::scan_prefix(outpoint))?
             .map(|row| HashPrefixRow::from_db_row(row).height())
-            .filter_map(move |height| self.chain.get_block_hash(height))
+            .filter_map(move |height| self.chain.get_block_hash(height)))
+    }
+
+    pub(crate) fn check_spending(&self) -> Result<()> {
+        self.store.check_spending()
     }
 
     // Return `Ok(true)` when the chain is fully synced and the index is compacted.
@@ -245,7 +291,7 @@ impl Index {
         daemon.for_blocks(blockhashes, |blockhash, block| {
             let height = heights.next().expect("unexpected block");
             self.stats.observe_duration("block", || {
-                index_single_block(blockhash, block, height, &mut batch);
+                index_single_block(blockhash, block, height, daemon.index_filter(), &mut batch);
             });
             self.stats.height.set("tip", height as f64);
         })?;
@@ -267,15 +313,21 @@ fn index_single_block(
     block_hash: BlockHash,
     block: SerBlock,
     height: usize,
+    index_filter: IndexFilter,
     batch: &mut WriteBatch,
 ) {
     struct IndexBlockVisitor<'a> {
         batch: &'a mut WriteBatch,
         height: usize,
+        index_filter: IndexFilter,
     }
 
     impl Visitor for IndexBlockVisitor<'_> {
         fn visit_transaction(&mut self, tx: &bsl::Transaction) -> ControlFlow<()> {
+            if !self.index_filter.index_txid() {
+                return ControlFlow::Continue(());
+            }
+
             let txid = bsl_txid(tx);
             self.batch
                 .txid_rows
@@ -284,6 +336,10 @@ fn index_single_block(
         }
 
         fn visit_tx_out(&mut self, _vout: usize, tx_out: &bsl::TxOut) -> ControlFlow<()> {
+            if !self.index_filter.index_funding() {
+                return ControlFlow::Continue(());
+            }
+
             let script = bitcoin::Script::from_bytes(tx_out.script_pubkey());
             // skip indexing unspendable outputs
             if !script.is_op_return() {
@@ -294,6 +350,10 @@ fn index_single_block(
         }
 
         fn visit_tx_in(&mut self, _vin: usize, tx_in: &bsl::TxIn) -> ControlFlow<()> {
+            if !self.index_filter.index_spending() {
+                return ControlFlow::Continue(());
+            }
+
             let prevout: OutPoint = tx_in.prevout().into();
             // skip indexing coinbase transactions' input
             if !prevout.is_null() {
@@ -313,7 +373,11 @@ fn index_single_block(
         }
     }
 
-    let mut index_block = IndexBlockVisitor { batch, height };
+    let mut index_block = IndexBlockVisitor {
+        batch,
+        height,
+        index_filter,
+    };
     bsl::Block::visit(&block, &mut index_block).expect("core returned invalid block");
 
     let len = block_hash
